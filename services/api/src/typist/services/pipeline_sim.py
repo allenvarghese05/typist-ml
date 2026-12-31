@@ -18,7 +18,7 @@ from typing import Any
 
 from fastapi.testclient import TestClient
 from sqlalchemy import Engine
-from sqlmodel import Session
+from sqlmodel import Session, col, select
 
 from typist.corpus.word_index import WordIndex
 from typist.db import unfreeze_config_for_testing
@@ -26,6 +26,7 @@ from typist.generation.llm.runtime import LLMRuntimeProtocol
 from typist.models import (
     Drill,
     ExperimentConfig,
+    GenerationJob,
 )
 from typist.schemas.events import KeystrokeEventIn
 from typist.services.session_stats import recompute_stats
@@ -35,6 +36,8 @@ from typist.services.test_composer import (
     persist_baseline,
 )
 from typist.worker import run_worker_once
+
+_MAX_JOB_RETRY_ROUNDS = 20
 
 
 def generate_scripted_keystrokes(
@@ -214,6 +217,34 @@ class PipelineSimulationResult:
     recomputed_sessions: int
 
 
+def _run_generation_jobs(
+    engine: Engine,
+    db_path: Path,
+    index: WordIndex,
+    runtime: LLMRuntimeProtocol | None,
+) -> None:
+    """Drain the generation queue, requeueing failed jobs up to _MAX_JOB_RETRY_ROUNDS times.
+
+    A failed job has job.retries incremented, which changes its next drill seed. Replenishing
+    instead would enqueue a new job with retries 0: the same seed, so the same failure every time.
+    """
+    for round_index in range(_MAX_JOB_RETRY_ROUNDS + 1):
+        while run_worker_once(engine, db_path, index, runtime=runtime) is not None:
+            pass
+        with Session(engine) as session:
+            failed = session.exec(
+                select(GenerationJob).where(col(GenerationJob.status) == "failed")
+            ).all()
+            if not failed or round_index == _MAX_JOB_RETRY_ROUNDS:
+                return
+            for job in failed:
+                job.status = "pending"
+                job.error = None
+                job.finished_at = None
+                session.add(job)
+            session.commit()
+
+
 def run_pipeline_simulation(
     client: TestClient,
     engine: Engine,
@@ -340,16 +371,14 @@ def run_pipeline_simulation(
         _log("6. Replenishing drill pool and running generation worker...")
         resp = client.post("/api/v1/admin/pool/replenish", json={"participant_id": pid})
         assert resp.status_code == 200, resp.text
-        while run_worker_once(engine, db_path, index, runtime=runtime) is not None:
-            pass
+        _run_generation_jobs(engine, db_path, index, runtime)
 
         # 7. Simulate practice sessions across Latin square
         _log(f"7. Typing {practice_days} practice sessions across Latin square...")
         for day in range(1, practice_days + 1):
             # Ensure drill pool is replenished for the upcoming practice session
             client.post("/api/v1/admin/pool/replenish", json={"participant_id": pid})
-            while run_worker_once(engine, db_path, index, runtime=runtime) is not None:
-                pass
+            _run_generation_jobs(engine, db_path, index, runtime)
             resp = client.post(
                 f"/api/v1/participants/{pid}/sessions",
                 json={"client_info": sim_client_info},
